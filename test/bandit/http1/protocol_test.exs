@@ -3787,6 +3787,41 @@ defmodule HTTP1ProtocolTest do
       Logger.error("IMPOSSIBLE")
       conn
     end
+
+    # Error handlers (such as Phoenix's) look for this message to decide whether they can still send
+    # an error response
+    @tag :capture_log
+    test "marks the response as sent if client closes while sendfile body is being written",
+         context do
+      Process.register(self(), __MODULE__)
+      path = Path.join(System.tmp_dir!(), "bandit-sendfile-#{System.unique_integer([:positive])}")
+      File.write!(path, :binary.copy("a", 20_000_000))
+      on_exit(fn -> File.rm(path) end)
+      client = SimpleHTTP1Client.tcp_client(context)
+
+      SimpleHTTP1Client.send(client, "GET", "/report_sendfile_error", [
+        "host: localhost",
+        "x-path: #{path}"
+      ])
+
+      assert {:ok, "HTTP/1.1 200 OK" <> _} = Transport.recv(client, 0)
+      Transport.close(client)
+
+      assert_receive {:sendfile_error, %Bandit.TransportError{}, marked_as_sent?}, 1_000
+      assert marked_as_sent?
+    end
+
+    def report_sendfile_error(conn) do
+      [path] = get_req_header(conn, "x-path")
+      send_file(conn, 200, path, 0, :all)
+    rescue
+      error ->
+        marked_as_sent? =
+          Plug.Conn.Adapter.already_sent() in elem(Process.info(self(), :messages), 1)
+
+        send(__MODULE__, {:sendfile_error, error, marked_as_sent?})
+        reraise error, __STACKTRACE__
+    end
   end
 
   describe "connection persistence / keepalive (RFC9112§9.3)" do

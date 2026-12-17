@@ -620,6 +620,9 @@ defmodule Bandit.HTTP2.Stream do
 
     @spec do_recv_rst_stream!(term(), term()) :: no_return()
     defp do_recv_rst_stream!(_stream, error_code) do
+      # Prevent error handlers from possibly trying to send a response on a stream which is reset
+      send(self(), {:plug_conn, :sent})
+
       case Bandit.HTTP2.Errors.to_reason(error_code) do
         reason when reason in [:no_error, :cancel] ->
           raise(Bandit.TransportError, message: "Client reset stream normally", error: :closed)

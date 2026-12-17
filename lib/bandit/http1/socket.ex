@@ -840,8 +840,13 @@ defmodule Bandit.HTTP1.Socket do
       send!(socket.socket, socket.send_buffer)
 
       case ThousandIsland.Socket.sendfile(socket.socket, path, offset, length) do
-        {:ok, _bytes_written} -> %{socket | write_state: :sent}
-        {:error, reason} -> socket_error!(reason)
+        {:ok, _bytes_written} ->
+          %{socket | write_state: :sent}
+
+        {:error, reason} ->
+          # Prevent error handlers from possibly trying to send again
+          send(self(), {:plug_conn, :sent})
+          socket_error!(reason)
       end
     end
 

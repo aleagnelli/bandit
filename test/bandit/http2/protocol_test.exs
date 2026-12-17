@@ -2003,6 +2003,68 @@ defmodule HTTP2ProtocolTest do
     end
   end
 
+  # Error handlers (such as Phoenix's) look for this message to decide whether they can still send an
+  # error response, which is never possible once the client has reset the stream
+  describe "marking the response as sent when the client resets the stream" do
+    setup do
+      Process.register(self(), __MODULE__)
+      :ok
+    end
+
+    @tag :capture_log
+    test "while a body is being written", context do
+      assert_marked_as_sent_on_reset(context, "/reset_send_resp")
+    end
+
+    def reset_send_resp(conn) do
+      report_error(fn -> send_resp(conn, 200, :binary.copy("a", 100_000)) end)
+    end
+
+    @tag :capture_log
+    test "while a sendfile body is being written", context do
+      path = Path.join(System.tmp_dir!(), "bandit-sendfile-#{System.unique_integer([:positive])}")
+      File.write!(path, :binary.copy("a", 100_000))
+      :persistent_term.put({__MODULE__, :reset_sendfile_path}, path)
+
+      on_exit(fn ->
+        :persistent_term.erase({__MODULE__, :reset_sendfile_path})
+        File.rm(path)
+      end)
+
+      assert_marked_as_sent_on_reset(context, "/reset_send_file")
+    end
+
+    def reset_send_file(conn) do
+      path = :persistent_term.get({__MODULE__, :reset_sendfile_path})
+      report_error(fn -> send_file(conn, 200, path, 0, :all) end)
+    end
+
+    # The body is larger than the default send window of 65_535 bytes, so the stream is still blocked
+    # on the rest of it when the reset arrives
+    defp assert_marked_as_sent_on_reset(context, path) do
+      socket = SimpleH2Client.setup_connection(context)
+      SimpleH2Client.send_simple_headers(socket, 1, :get, path, context.port)
+      assert SimpleH2Client.successful_response?(socket, 1, false)
+      assert {:ok, 1, false, _data} = SimpleH2Client.recv_body(socket)
+
+      SimpleH2Client.send_rst_stream(socket, 1, Bandit.HTTP2.Errors.cancel())
+
+      assert_receive {:response_error, %Bandit.TransportError{}, marked_as_sent?}, 1_000
+      assert marked_as_sent?
+    end
+
+    defp report_error(fun) do
+      fun.()
+    rescue
+      error ->
+        marked_as_sent? =
+          Plug.Conn.Adapter.already_sent() in elem(Process.info(self(), :messages), 1)
+
+        send(__MODULE__, {:response_error, error, marked_as_sent?})
+        reraise error, __STACKTRACE__
+    end
+  end
+
   # GHSA-xj8g-532w-jv94: a stream blocked writing against the *connection* send window used to
   # sit in a `GenServer.call(connection_pid, ..., :infinity)` that neither RST_STREAM nor any
   # timeout could release, pinning the stream process (and any resources its Plug held) forever.
